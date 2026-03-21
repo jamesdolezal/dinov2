@@ -163,9 +163,10 @@ def do_train(cfg, model, resume=False):
     OFFICIAL_EPOCH_LENGTH = cfg.train.OFFICIAL_EPOCH_LENGTH
     max_iter = cfg.optim.epochs * OFFICIAL_EPOCH_LENGTH
 
+    checkpoint_period = cfg.train.get("saveckp_freq", 3 * OFFICIAL_EPOCH_LENGTH)
     periodic_checkpointer = PeriodicCheckpointer(
         checkpointer,
-        period=3 * OFFICIAL_EPOCH_LENGTH,
+        period=checkpoint_period,
         max_iter=max_iter,
         max_to_keep=3,
     )
@@ -180,7 +181,8 @@ def do_train(cfg, model, resume=False):
         max_num_patches=0.5 * img_size // patch_size * img_size // patch_size,
     )
 
-    is_slideflow = 'slideflow' in cfg.train
+    is_webdataset = cfg.train.dataset_path == "webdataset"
+    is_slideflow = 'slideflow' in cfg.train and not is_webdataset
     aug_kw = dict(
         global_crops_size=cfg.crops.global_crops_size,
         local_crops_size=cfg.crops.local_crops_size,
@@ -214,14 +216,19 @@ def do_train(cfg, model, resume=False):
 
     # setup data loader
 
-    dataset = make_dataset(
-        dataset_str=cfg.train.dataset_path,
-        transform=data_transform,
-        target_transform=lambda _: (),
-        slideflow_args=(None if 'slideflow' not in cfg.train else cfg.train.slideflow)
-    )
-    # sampler_type = SamplerType.INFINITE
-    sampler_type = SamplerType.SHARDED_INFINITE
+    if is_webdataset:
+        from dinov2.data.wds_loader import make_webdataset
+        dataset = make_webdataset(cfg_train=cfg.train, image_transform=data_transform)
+        sampler_type = None
+    else:
+        dataset = make_dataset(
+            dataset_str=cfg.train.dataset_path,
+            transform=data_transform,
+            target_transform=lambda _: (),
+            slideflow_args=(None if 'slideflow' not in cfg.train else cfg.train.slideflow)
+        )
+        # sampler_type = SamplerType.INFINITE
+        sampler_type = SamplerType.SHARDED_INFINITE
     data_loader = make_data_loader(
         dataset=dataset,
         batch_size=cfg.train.batch_size_per_gpu,
@@ -237,6 +244,7 @@ def do_train(cfg, model, resume=False):
     # training loop
 
     iteration = start_iter
+    total_tiles_seen = start_iter * cfg.train.batch_size_per_gpu * distributed.get_global_size()
 
     logger.info("Starting training from iteration {}".format(start_iter))
     metrics_file = os.path.join(cfg.train.output_dir, "training_metrics.json")
@@ -299,11 +307,14 @@ def do_train(cfg, model, resume=False):
             raise AssertionError
         losses_reduced = sum(loss for loss in loss_dict_reduced.values())
 
+        total_tiles_seen += int(current_batch_size) * distributed.get_global_size()
+
         metric_logger.update(lr=lr)
         metric_logger.update(wd=wd)
         metric_logger.update(mom=mom)
         metric_logger.update(last_layer_lr=last_layer_lr)
         metric_logger.update(current_batch_size=current_batch_size)
+        metric_logger.update(total_tiles_seen=total_tiles_seen)
         metric_logger.update(total_loss=losses_reduced, **loss_dict_reduced)
 
         # checkpointing and testing
