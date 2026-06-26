@@ -21,8 +21,33 @@ from dinov2.models.vision_transformer import BlockChunk
 
 try:
     from xformers.ops import fmha
+
+    XFORMERS_AVAILABLE = True
 except ImportError:
-    raise AssertionError("xFormers is required for training")
+    XFORMERS_AVAILABLE = False
+
+
+class _PseudoBlockDiagonalSplit:
+    """Fallback for fmha.BlockDiagonalMask when xFormers is not available.
+
+    fmha.BlockDiagonalMask.from_tensor_list takes a list of [1, seq_len_i, dim]
+    tensors, concatenates along the sequence dimension (dim=1), and returns a
+    block-diagonal mask plus the concatenated tensor. The .split() method
+    reverses the concatenation. The head (MLP) is applied to the concatenated
+    tensor — since it operates per-token, no cross-attention mask is needed.
+    """
+
+    def __init__(self, sizes):
+        self.sizes = sizes
+
+    @staticmethod
+    def from_tensor_list(tensors):
+        sizes = [t.shape[1] for t in tensors]
+        cat = torch.cat(tensors, dim=1)
+        return _PseudoBlockDiagonalSplit(sizes), cat
+
+    def split(self, x):
+        return list(x.split(self.sizes, dim=1))
 
 
 logger = logging.getLogger("dinov2")
@@ -45,7 +70,34 @@ class SSLMetaArch(nn.Module):
         if cfg.student.pretrained_weights:
             chkpt = torch.load(cfg.student.pretrained_weights)
             logger.info(f"OPTIONS -- pretrained weights: loading from {cfg.student.pretrained_weights}")
-            student_backbone.load_state_dict(chkpt["model"], strict=False)
+            # Guard: load_state_dict(strict=False) silently skips parameters
+            # whose shapes don't match. That's catastrophic for pos_embed --
+            # a silent skip means training starts with a freshly-initialized
+            # (trunc_normal) pos_embed on top of pretrained attention weights.
+            # If this fires, set `student.pretrained_weights_img_size` to the
+            # checkpoint's native training resolution (e.g. 518 for Meta
+            # ViT-L/14) so the student is built with a matching pos_embed,
+            # and the model's interpolate_pos_encoding() downsamples on the
+            # fly each forward pass.
+            ckpt_pe = chkpt["model"].get("pos_embed")
+            if ckpt_pe is not None and ckpt_pe.shape != student_backbone.pos_embed.shape:
+                raise RuntimeError(
+                    f"pos_embed shape mismatch when loading pretrained weights: "
+                    f"checkpoint {tuple(ckpt_pe.shape)} vs student "
+                    f"{tuple(student_backbone.pos_embed.shape)}. Set "
+                    f"student.pretrained_weights_img_size to the checkpoint's "
+                    f"native resolution (e.g. 518 for Meta ViT-L/14) so the "
+                    f"pretrained pos_embed loads cleanly and is interpolated "
+                    f"on the fly to the training crop size."
+                )
+            missing, unexpected = student_backbone.load_state_dict(chkpt["model"], strict=False)
+            logger.info(
+                f"pretrained load: missing={len(missing)} unexpected={len(unexpected)}"
+            )
+            if missing:
+                logger.info(f"pretrained load missing keys: {missing}")
+            if unexpected:
+                logger.info(f"pretrained load unexpected keys: {unexpected}")
 
         self.embed_dim = embed_dim
         self.dino_out_dim = cfg.dino.head_n_prototypes
@@ -262,7 +314,10 @@ class SSLMetaArch(nn.Module):
                 ]
 
         # 2: run
-        _attn_bias, cat_inputs = fmha.BlockDiagonalMask.from_tensor_list(inputs_for_student_head_list)
+        if XFORMERS_AVAILABLE:
+            _attn_bias, cat_inputs = fmha.BlockDiagonalMask.from_tensor_list(inputs_for_student_head_list)
+        else:
+            _attn_bias, cat_inputs = _PseudoBlockDiagonalSplit.from_tensor_list(inputs_for_student_head_list)
         outputs_list = _attn_bias.split(self.student.dino_head(cat_inputs))
 
         # 3a: local crops cls tokens
@@ -348,9 +403,10 @@ class SSLMetaArch(nn.Module):
     def fsdp_synchronize_streams(self):
         if self.need_to_synchronize_fsdp_streams:
             torch.cuda.synchronize()
-            self.student.dino_head._streams = (
-                self.teacher.dino_head._streams
-            ) = self.student.backbone._streams = self.teacher.backbone._streams
+            if hasattr(self.student.backbone, "_streams"):
+                self.student.dino_head._streams = (
+                    self.teacher.dino_head._streams
+                ) = self.student.backbone._streams = self.teacher.backbone._streams
             self.need_to_synchronize_fsdp_streams = False
 
     def update_teacher(self, m):

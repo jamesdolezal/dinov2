@@ -150,6 +150,10 @@ def _make_sampler(
     size: int = -1,
     advance: int = 0,
 ) -> Optional[Sampler]:
+    if type is None:
+        logger.info("sampler: none")
+        return None
+
     sample_count = len(dataset)
 
     if type == SamplerType.INFINITE:
@@ -220,6 +224,7 @@ def make_data_loader(
     drop_last: bool = True,
     persistent_workers: bool = False,
     collate_fn: Optional[Callable[[List[T]], Any]] = None,
+    prefetch_factor: int = 2,
 ):
     """
     Creates a data loader with the specified parameters.
@@ -257,6 +262,7 @@ def make_data_loader(
         drop_last=drop_last,
         persistent_workers=persistent_workers,
         collate_fn=collate_fn,
+        prefetch_factor=prefetch_factor if num_workers > 0 else None,
     )
 
     try:

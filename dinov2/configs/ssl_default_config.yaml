@@ -6,38 +6,38 @@ compute_precision:
     backbone:
       sharding_strategy: SHARD_GRAD_OP
       mixed_precision:
-        param_dtype: fp16
-        reduce_dtype: fp16
+        param_dtype: bf16
+        reduce_dtype: bf16
         buffer_dtype: fp32
     dino_head:
       sharding_strategy: SHARD_GRAD_OP
       mixed_precision:
-        param_dtype: fp16
-        reduce_dtype: fp16
+        param_dtype: bf16
+        reduce_dtype: bf16
         buffer_dtype: fp32
     ibot_head:
       sharding_strategy: SHARD_GRAD_OP
       mixed_precision:
-        param_dtype: fp16
-        reduce_dtype: fp16
+        param_dtype: bf16
+        reduce_dtype: bf16
         buffer_dtype: fp32
   student:
     backbone:
       sharding_strategy: SHARD_GRAD_OP
       mixed_precision:
-        param_dtype: fp16
-        reduce_dtype: fp16
+        param_dtype: bf16
+        reduce_dtype: bf16
         buffer_dtype: fp32
     dino_head:
       sharding_strategy: SHARD_GRAD_OP
       mixed_precision:
-        param_dtype: fp16
+        param_dtype: bf16
         reduce_dtype: fp32
         buffer_dtype: fp32
     ibot_head:
       sharding_strategy: SHARD_GRAD_OP
       mixed_precision:
-        param_dtype: fp16
+        param_dtype: bf16
         reduce_dtype: fp32
         buffer_dtype: fp32
 dino:
@@ -65,6 +65,7 @@ train:
   saveckp_freq: 20
   seed: 0
   num_workers: 10
+  prefetch_factor: 2  # effective buffer = num_workers * prefetch_factor / batch_size batches; increase for large batch_size
   OFFICIAL_EPOCH_LENGTH: 1250
   cache_dataset: true
   centering: "centering" # or "sinkhorn_knopp"
@@ -75,6 +76,13 @@ student:
   layerscale: 1.0e-05
   drop_path_uniform: true
   pretrained_weights: ''
+  # If set, build the student/teacher with pos_embed sized for this image
+  # resolution (e.g. 518 for Meta's ViT-L/14 DINOv2 pretrain). The
+  # pretrained pos_embed loads with shapes matching, and is interpolated
+  # on the fly at each forward pass down to the training crop size. This
+  # preserves the full learned spatial grid instead of pre-compressing it.
+  # null => fall back to crops.global_crops_size (legacy behavior).
+  pretrained_weights_img_size: null
   ffn_layer: "mlp"
   block_chunks: 0
   qkv_bias: true
